@@ -1,4 +1,4 @@
-# ramwarden
+# mem-guard
 
 Stop Linux desktops from freezing when RAM runs out.
 
@@ -6,7 +6,7 @@ When a dev server, browser or container slowly eats memory, a desktop with swap 
 crash — it thrashes until the UI is frozen and the only way out is a TTY or the power button. The
 kernel OOM killer acts too late, and `systemd-oomd`'s defaults (60% stall for 20 s) rarely fire.
 
-ramwarden watches memory every 2 seconds and acts **before** that point:
+mem-guard watches memory every 2 seconds and acts **before** that point:
 
 | Level | Trigger | What happens |
 |---|---|---|

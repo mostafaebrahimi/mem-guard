@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Remove ramwarden for the current user.
+# Remove mem-guard for the current user.
 set -euo pipefail
 EXT=mem-guard@mostafa
 

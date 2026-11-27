@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install ramwarden for the current user (no root needed).
+# Install mem-guard for the current user (no root needed).
 #   ./install.sh            guard + top-bar extension + 12G cap on desktop apps
 #   ./install.sh --no-cap   skip the app.slice memory cap
 set -euo pipefail
