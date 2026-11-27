@@ -1,5 +1,7 @@
 # mem-guard
 
+![mem-guard: stop your Linux desktop from freezing when RAM runs out](docs/banner.png)
+
 Stop Linux desktops from freezing when RAM runs out.
 
 When a dev server, browser or container slowly eats memory, a desktop with swap usually doesn't
