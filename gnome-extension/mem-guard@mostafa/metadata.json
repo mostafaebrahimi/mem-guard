@@ -1,0 +1,6 @@
+{
+  "uuid": "mem-guard@mostafa",
+  "name": "Memory Guard",
+  "description": "RAM / swap / pressure in the top bar, with an on/off switch for mem-guard's automatic stop at critical memory.",
+  "shell-version": ["45", "46", "47", "48"]
+}

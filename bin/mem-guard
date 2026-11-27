@@ -1,0 +1,242 @@
+#!/usr/bin/python3 -I
+"""mem-guard: warn before RAM runs out, and stop the biggest dev workload before the desktop freezes.
+
+Levels (checked every 2s):
+  WARN      MemAvailable < WARN_AVAIL  or swap used > WARN_SWAP
+            -> desktop notification listing the top memory users (max once per minute)
+  CRITICAL  MemAvailable < CRIT_AVAIL  or memory PSI "full" avg10 > CRIT_PSI for 2 checks in a row
+            -> stop the biggest candidate (docker container -> `docker stop`, process -> SIGTERM, SIGKILL after 5s)
+               and send a notification saying what was stopped.
+
+Never touched: the desktop (gnome-shell, Xorg, ...), terminals, Claude Code sessions, and root processes
+other than docker containers.
+
+Usage: mem-guard            run the daemon (systemd user service mem-guard.service)
+       mem-guard --status   print current levels and what it WOULD stop, then exit
+Logs:  journalctl --user -u mem-guard -f
+"""
+import json, os, re, signal, subprocess, sys, time
+
+GiB = 1024 ** 3
+WARN_AVAIL = 2.5 * GiB
+WARN_SWAP = 0.50
+CRIT_AVAIL = float(os.environ.get('MEMGUARD_CRIT_GIB', 1.0)) * GiB   # env override only for testing
+CRIT_PSI = 25.0          # % of time ALL tasks stalled on memory, 10s average
+INTERVAL = 2
+WARN_EVERY = 60
+COOLDOWN = 15
+
+PROTECTED = re.compile(
+    r'^(systemd|gnome-shell|Xorg|Xwayland|gdm.*|gnome-session.*|mutter.*|dbus.*|pipewire.*|wireplumber|'
+    r'pulseaudio|ibus.*|gsd-.*|gnome-terminal.*|at-spi.*|xdg-.*|evolution.*|gvfs.*|tracker.*|'
+    r'claude|mem-guard|sshd|login|zsh|bash|sh|tmux.*|screen)$')
+# Preferred victims: dev servers / build tools / VMs. Others are only picked at a 0.5 weight.
+PREFER = re.compile(
+    r'(next-server|^node$|^bun$|^deno$|^java$|^python[0-9.]*$|vite|esbuild|webpack|turbopack|jest|vitest|'
+    r'tsc|tsserver|gradle|kotlin|qemu|VirtualBox|^chrome$|^firefox|^code$|^Telegram$)', re.I)
+UID = os.getuid()
+
+
+def meminfo():
+    m = {}
+    with open('/proc/meminfo') as f:
+        for line in f:
+            k, v = line.split(':')
+            m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+def psi_full_avg10():
+    try:
+        with open('/proc/pressure/memory') as f:
+            for line in f:
+                if line.startswith('full'):
+                    return float(line.split()[1].split('=')[1])
+    except OSError:
+        pass
+    return 0.0
+
+
+def human(n):
+    return f'{n / GiB:.1f}G' if n >= GiB else f'{n / 1024**2:.0f}M'
+
+
+def docker_containers():
+    """Running containers with their cgroup memory (fast: reads sysfs, no docker stats)."""
+    out = []
+    try:
+        r = subprocess.run(['docker', 'ps', '--no-trunc', '--format', '{{.ID}} {{.Names}}'],
+                           capture_output=True, text=True, timeout=5)
+    except Exception:
+        return out
+    for line in r.stdout.splitlines():
+        cid, name = line.split(' ', 1)
+        p = f'/sys/fs/cgroup/system.slice/docker-{cid}.scope/memory.current'
+        try:
+            mem = int(open(p).read())
+        except OSError:
+            continue
+        out.append({'kind': 'container', 'id': cid, 'name': name, 'mem': mem, 'score': mem * 0.9})
+    return out
+
+
+def processes():
+    out = []
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            st = os.stat(f'/proc/{pid}')
+            if st.st_uid != UID:
+                continue
+            comm = open(f'/proc/{pid}/comm').read().strip()
+            with open(f'/proc/{pid}/status') as f:
+                rss = next((int(l.split()[1]) * 1024 for l in f if l.startswith('VmRSS:')), 0)
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\0', b' ').decode(errors='replace')
+        except (OSError, StopIteration):
+            continue
+        if rss == 0 or PROTECTED.match(comm):
+            continue
+        try:  # processes inside docker containers are handled as containers (docker stop)
+            if 'docker-' in open(f'/proc/{pid}/cgroup').read():
+                continue
+        except OSError:
+            continue
+        weight = 1.0 if (PREFER.search(comm) or PREFER.search(cmd[:200])) else 0.5
+        out.append({'kind': 'process', 'id': int(pid), 'name': comm, 'cmd': cmd[:120], 'mem': rss,
+                    'score': rss * weight})
+    return out
+
+
+def candidates():
+    c = processes() + docker_containers()
+    c.sort(key=lambda x: x['score'], reverse=True)
+    return c
+
+
+def top_summary(c, n=5):
+    by_mem = sorted(c, key=lambda x: x['mem'], reverse=True)[:n]
+    return '\n'.join(f"{human(x['mem']):>6}  {'🐳 ' if x['kind'] == 'container' else ''}{x['name']}" for x in by_mem)
+
+
+def notify(title, body, urgency='critical'):
+    print(f'[{urgency}] {title}: {body}', flush=True)
+    try:
+        subprocess.run(['notify-send', '-u', urgency, '-a', 'mem-guard', '-i', 'dialog-warning', title, body],
+                       timeout=5)
+    except Exception as e:
+        print(f'notify failed: {e}', flush=True)
+
+
+def stop(v):
+    if v['kind'] == 'container':
+        subprocess.run(['docker', 'stop', '-t', '5', v['id']], capture_output=True, timeout=30)
+        return f"stopped container {v['name']} ({human(v['mem'])}). Start again: docker start {v['name']}"
+    pid = v['id']
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(10):
+            time.sleep(0.5)
+            os.kill(pid, 0)
+        os.kill(pid, signal.SIGKILL)
+        how = 'killed'
+    except ProcessLookupError:
+        how = 'stopped'
+    return f"{how} {v['name']} pid {pid} ({human(v['mem'])})\n{v['cmd']}"
+
+
+def state():
+    m = meminfo()
+    avail = m['MemAvailable']
+    swap_used = (m['SwapTotal'] - m['SwapFree']) / m['SwapTotal'] if m['SwapTotal'] else 0.0
+    return avail, swap_used, psi_full_avg10()
+
+
+def status():
+    avail, swap_used, psi = state()
+    print(f'MemAvailable {human(avail)}  (warn < {human(WARN_AVAIL)}, critical < {human(CRIT_AVAIL)})')
+    print(f'Swap used    {swap_used:.0%}  (warn > {WARN_SWAP:.0%})')
+    print(f'PSI full10   {psi:.1f}%  (critical > {CRIT_PSI}%)')
+    c = candidates()
+    print('\nWould stop first (in order):')
+    for x in c[:8]:
+        print(f"  {human(x['mem']):>6}  {x['kind']:<9} {x['name']:<22} {x.get('cmd', '')[:70]}")
+
+
+DISABLED_FLAG = os.path.expanduser('~/.config/mem-guard/disabled')     # exists -> monitor only, never stop anything
+STATE_FILE = os.path.join(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{UID}'), 'mem-guard.json')
+LAST_ACTION_FILE = os.path.expanduser('~/.local/state/mem-guard/last-action.json')
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def main():
+    last_warn = 0.0
+    last_action = 0.0
+    last_top = 0.0
+    top = []
+    victim = None
+    psi_hits = 0
+    try:
+        action = json.load(open(LAST_ACTION_FILE))
+    except (OSError, ValueError):
+        action = None
+    print('mem-guard started', flush=True)
+    while True:
+        m = meminfo()
+        avail, swap_used, psi = state()
+        enabled = not os.path.exists(DISABLED_FLAG)
+        psi_hits = psi_hits + 1 if psi > CRIT_PSI else 0
+        now = time.time()
+        critical = avail < CRIT_AVAIL or psi_hits >= 2
+        warn = avail < WARN_AVAIL or swap_used > WARN_SWAP
+        level = 'critical' if critical else 'warn' if warn else 'ok'
+
+        if enabled and critical and now - last_action > COOLDOWN:
+            c = candidates()
+            if c:
+                msg = stop(c[0])
+                notify('Memory critical: stopped a process',
+                       f'Available {human(avail)}, swap {swap_used:.0%}, stall {psi:.0f}%\n{msg}')
+            else:
+                msg = 'Nothing safe to stop'
+                notify('Memory critical', 'Nothing safe to stop. Close something now!')
+            action = {'ts': time.time(), 'msg': msg}
+            write_json(LAST_ACTION_FILE, action)
+            last_action = time.time()
+            psi_hits = 0
+            last_top = 0
+        elif enabled and warn and now - last_warn > WARN_EVERY:
+            notify('Memory low',
+                   f'Available {human(avail)}, swap {swap_used:.0%}. Biggest users:\n{top_summary(candidates())}\n'
+                   f'Below {human(CRIT_AVAIL)} the biggest one gets stopped automatically.', 'normal')
+            last_warn = now
+
+        # top list for the panel: every 10s normally, every cycle when memory is tight
+        if level != 'ok' or now - last_top > 10:
+            c = candidates()
+            victim = c[0]['name'] if c else None
+            top = [{'name': x['name'], 'kind': x['kind'], 'mem': x['mem']}
+                   for x in sorted(c, key=lambda x: x['mem'], reverse=True)[:6]]
+            last_top = now
+        try:
+            write_json(STATE_FILE, {
+                'ts': now, 'enabled': enabled, 'level': level,
+                'avail': avail, 'total': m['MemTotal'],
+                'swap_used': m['SwapTotal'] - m['SwapFree'], 'swap_total': m['SwapTotal'],
+                'psi': psi, 'warn_avail': WARN_AVAIL, 'crit_avail': CRIT_AVAIL, 'crit_psi': CRIT_PSI,
+                'next_victim': victim,
+                'top': top, 'last_action': action})
+        except OSError as e:
+            print(f'state write failed: {e}', flush=True)
+        time.sleep(INTERVAL)
+
+
+if __name__ == '__main__':
+    status() if '--status' in sys.argv else main()

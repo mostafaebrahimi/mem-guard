@@ -1,0 +1,13 @@
+[Unit]
+Description=mem-guard: warn on low RAM, stop the biggest dev workload before the desktop freezes
+
+[Service]
+ExecStart=%h/.local/bin/mem-guard
+Restart=always
+RestartSec=3
+Nice=-5
+# keep the guard itself in RAM-reclaim priority so it still runs under pressure
+MemoryMin=64M
+
+[Install]
+WantedBy=default.target
