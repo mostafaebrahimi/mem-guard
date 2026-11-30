@@ -2,7 +2,7 @@
 """mem-guard: warn before RAM runs out, and stop the biggest dev workload before the desktop freezes.
 
 Levels (checked every 2s):
-  WARN      MemAvailable < WARN_AVAIL  or swap used > WARN_SWAP
+  WARN      MemAvailable < WARN_AVAIL  or (swap used > WARN_SWAP and MemAvailable < SWAP_WARN_AVAIL)
             -> desktop notification listing the top memory users (max once per minute)
   CRITICAL  MemAvailable < CRIT_AVAIL  or memory PSI "full" avg10 > CRIT_PSI for 2 checks in a row
             -> stop the biggest candidate (docker container -> `docker stop`, process -> SIGTERM, SIGKILL after 5s)
@@ -20,6 +20,8 @@ import json, os, re, signal, subprocess, sys, time
 GiB = 1024 ** 3
 WARN_AVAIL = 2.5 * GiB
 WARN_SWAP = 0.50
+SWAP_WARN_AVAIL = 4 * GiB   # swap usage only counts when MemAvailable is also below this:
+                            # idle pages stay in swap long after RAM frees up, so swap alone is not pressure
 CRIT_AVAIL = float(os.environ.get('MEMGUARD_CRIT_GIB', 1.0)) * GiB   # env override only for testing
 CRIT_PSI = 25.0          # % of time ALL tasks stalled on memory, 10s average
 INTERVAL = 2
@@ -155,7 +157,7 @@ def state():
 def status():
     avail, swap_used, psi = state()
     print(f'MemAvailable {human(avail)}  (warn < {human(WARN_AVAIL)}, critical < {human(CRIT_AVAIL)})')
-    print(f'Swap used    {swap_used:.0%}  (warn > {WARN_SWAP:.0%})')
+    print(f'Swap used    {swap_used:.0%}  (warn > {WARN_SWAP:.0%} while available < {human(SWAP_WARN_AVAIL)})')
     print(f'PSI full10   {psi:.1f}%  (critical > {CRIT_PSI}%)')
     c = candidates()
     print('\nWould stop first (in order):')
@@ -195,7 +197,7 @@ def main():
         psi_hits = psi_hits + 1 if psi > CRIT_PSI else 0
         now = time.time()
         critical = avail < CRIT_AVAIL or psi_hits >= 2
-        warn = avail < WARN_AVAIL or swap_used > WARN_SWAP
+        warn = avail < WARN_AVAIL or (swap_used > WARN_SWAP and avail < SWAP_WARN_AVAIL)
         level = 'critical' if critical else 'warn' if warn else 'ok'
 
         if enabled and critical and now - last_action > COOLDOWN:
