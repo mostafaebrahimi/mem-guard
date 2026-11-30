@@ -13,7 +13,7 @@ mem-guard watches memory every 2 seconds and acts **before** that point:
 | Level | Trigger | What happens |
 |---|---|---|
 | OK | — | nothing |
-| **Warn** | MemAvailable < 2.5 GiB, or swap > 50% used | desktop notification listing the biggest memory users (max once a minute) |
+| **Warn** | MemAvailable < 2.5 GiB, or swap > 50% used while MemAvailable < 4 GiB | desktop notification listing the biggest memory users (max once a minute) |
 | **Critical** | MemAvailable < 1 GiB, or memory PSI `full avg10` > 25% for 2 checks | stops the biggest candidate and tells you what it stopped |
 
 What it stops, in order of preference:
